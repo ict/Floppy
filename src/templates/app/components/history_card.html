@@ -16,10 +16,30 @@
   <div class="media-card-visual relative">
     {% with entry.item|display_title:user as preferred_entry_title %}
     <a hx-boost="true"
+       {% if entry.poster_wide %}style="position: relative;"{% endif %}
        href="{% if entry.media_type == MediaTypes.MUSIC.value and entry.album %}{{ entry.album|music_album_url }}{% elif entry.media_type == MediaTypes.PODCAST.value and entry.show and entry.show.podcast_uuid %}{% url 'media_details' source='pocketcasts' media_type='podcast' media_id=entry.show.podcast_uuid title=entry.show.slug|default:entry.show.title|slug %}{% else %}{{ entry.item|media_url }}{% endif %}">
+      {% if entry.poster_wide %}
+        {# Landscape artwork (episode still) in a 2:3 card: letterbox it over a
+           blurred copy of itself instead of cropping a strip out of the middle.
+           Styles are inline on purpose -- .search-result-card .media-card-poster
+           forces object-fit: cover !important, and utility classes not already
+           emitted by the Tailwind build would not exist in main.css. #}
+        <img alt=""
+             aria-hidden="true"
+             loading="lazy"
+             decoding="async"
+             src="{{ entry.poster|image_url }}"
+             style="position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; filter: blur(18px) brightness(0.5); transform: scale(1.15);">
+        <img alt="{{ preferred_entry_title|default:entry.display_title|default:entry.title }}"
+             loading="lazy"
+             decoding="async"
+             src="{{ entry.poster|image_url }}"
+             style="position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;">
+      {% else %}
       <img loading="lazy" decoding="sync" alt="{{ preferred_entry_title|default:entry.display_title|default:entry.title }}"
            class="media-card-poster w-full {% if card_class == 'search-result-card-square' %}aspect-[1/1]{% else %}aspect-[2/3]{% endif %} {% if entry.poster != IMG_NONE %}object-cover{% endif %}"
            src="{{ entry.poster|image_url }}">
+      {% endif %}
     </a>
     {% endwith %}
 

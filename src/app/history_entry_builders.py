@@ -148,18 +148,44 @@ def _format_boardgame_plays(plays: int) -> str:
 # ── Episode / movie builders ──────────────────────────────────────────────────
 
 
-def _get_episode_poster(episode):
-    """Prefer show/season posters over episodic stills for consistent cards."""
+def _resolve_episode_poster(episode):
+    """Return (poster, is_still) for an episode.
+
+    Provider-backed shows keep their show/season poster so the grid stays a
+    consistent wall of 2:3 art. Manual shows are different: they are created by
+    integrations (a Kodi scrobbler, an importer) where the "show" is a bucket
+    like a YouTube channel with a placeholder poster, and the only meaningful
+    artwork is the per-episode still. Use the still there, and tell the caller
+    it is a landscape image so the card can letterbox it instead of cropping a
+    narrow strip out of the middle.
+    """
     season_item = getattr(episode.related_season, "item", None)
-    getattr(episode, "item", None)
+    episode_item = getattr(episode, "item", None)
     tv_item = getattr(getattr(episode.related_season, "related_tv", None), "item", None)
 
-    return (
+    episode_image = getattr(episode_item, "image", None)
+    if (
+        getattr(episode_item, "source", None) == "manual"
+        and helpers.has_real_image(episode_image)
+        and episode_image != getattr(tv_item, "image", None)
+        and episode_image != getattr(season_item, "image", None)
+    ):
+        return episode_image, True
+
+    poster = (
         getattr(tv_item, "image", None)
         or getattr(season_item, "image", None)
-        or getattr(episode.item, "image", None)
+        or episode_image
         or settings.IMG_NONE
     )
+
+    return poster, False
+
+
+def _get_episode_poster(episode):
+    """Return the poster used for an episode card."""
+    poster, _ = _resolve_episode_poster(episode)
+    return poster
 
 
 def _get_episode_display_title(episode, episode_title_map=None):
@@ -233,11 +259,14 @@ def _build_episode_entry(episode, episode_title_map=None):
             f"S{episode_item.season_number:02d}E{episode_item.episode_number:02d}"
         )
 
+    poster, poster_is_still = _resolve_episode_poster(episode)
+
     entry = {
         "media_type": MediaTypes.EPISODE.value,
         "item": _serialize_item(entry_item),
         "show": _serialize_show(tv_item),
-        "poster": _get_episode_poster(episode),
+        "poster": poster,
+        "poster_wide": poster_is_still,
         "title": title,
         "display_title": display_title,
         "episode_label": episode_label,
