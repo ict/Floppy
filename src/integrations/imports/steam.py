@@ -95,6 +95,13 @@ class SteamImporter:
             for media_type, media_list in self.bulk_media.items()
         }
 
+        # A run that only records playtime creates no media, so without these
+        # the task result reads "No media was imported" on the very runs that
+        # did the useful work.
+        if self.played:
+            imported_counts["playtime_games"] = self.played
+            imported_counts["playtime_minutes"] = self.minutes_played
+
         logger.info(
             "Steam import completed for user %s: %s",
             self.user.username,

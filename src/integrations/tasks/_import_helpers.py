@@ -102,6 +102,21 @@ def format_import_message(imported_counts, warning_messages=None):
     else:
         info_message = f"Imported {helpers.join_with_commas_and(parts)}."
 
+    # Playtime updates are not imports of new media — an importer that only
+    # advanced the progress of games already tracked (Steam) would otherwise
+    # report "No media was imported" on every run that recorded play.
+    playtime_games = imported_counts.get("playtime_games", 0)
+    playtime_minutes = imported_counts.get("playtime_minutes", 0)
+    if playtime_games:
+        playtime_message = (
+            f"Recorded {playtime_minutes} minute"
+            f"{'s' if playtime_minutes != 1 else ''} of play across "
+            f"{playtime_games} game{'s' if playtime_games != 1 else ''}."
+        )
+        info_message = (
+            playtime_message if not parts else f"{info_message} {playtime_message}"
+        )
+
     metric_parts = []
     metric_mappings = [
         ("created", "created"),

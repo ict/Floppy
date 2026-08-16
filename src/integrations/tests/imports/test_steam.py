@@ -18,6 +18,7 @@ from integrations.imports import (
     helpers,
     steam,
 )
+from integrations.tasks._import_helpers import format_import_message
 
 mock_path = Path(__file__).resolve().parent.parent / "mock_data"
 app_mock_path = (
@@ -241,6 +242,39 @@ class ImportSteam(TestCase):
 
         game = Game.objects.get(user=self.user)
         self.assertEqual(game.history.count(), 1)
+
+    @patch("integrations.imports.steam.services.api_request")
+    @patch("integrations.imports.steam.external_game")
+    @patch("integrations.imports.steam.services.get_media_metadata")
+    def test_playtime_gain_is_reported_in_the_task_result(
+        self,
+        mock_get_metadata,
+        mock_external_game,
+        mock_api_request,
+    ):
+        """A run that only records play must say so, not "No media was imported"."""
+        cache.clear()
+        self.addCleanup(cache.clear)
+        mock_external_game.return_value = 1
+        mock_get_metadata.return_value = {
+            "title": "Counter-Strike 2",
+            "image": "http://example.com/cs2.jpg",
+            "max_progress": None,
+        }
+        mock_api_request.return_value = _owned_games_response(1250)
+
+        with patch("app.models.Item.fetch_releases"):
+            steam.importer("76561198000000000", self.user, "new")
+
+            mock_api_request.return_value = _owned_games_response(1310)
+            imported_counts, _ = steam.importer("76561198000000000", self.user, "new")
+
+        self.assertEqual(imported_counts["playtime_games"], 1)
+        self.assertEqual(imported_counts["playtime_minutes"], 60)
+        self.assertEqual(
+            format_import_message(imported_counts),
+            "Recorded 60 minutes of play across 1 game.",
+        )
 
     @patch("integrations.imports.steam.services.api_request")
     @patch("integrations.imports.steam.external_game")
