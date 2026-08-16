@@ -36,8 +36,9 @@ def _coerce_timedelta(value, default):
 
 
 # Bumped past upstream's 21: episode entries now carry `poster_wide` and manual
-# episodes resolve to their own still, so day blobs cached under v21 hold stale
-# posters.
+# episodes resolve to their own still, and games get a per-day play entry from
+# HistoricalGame playtime gains, so day blobs cached under v21 hold stale
+# posters and the old whole-row game entry.
 HISTORY_CACHE_VERSION = 22
 HISTORY_INDEX_PREFIX = f"history_index_v{HISTORY_CACHE_VERSION}"
 HISTORY_DAY_PREFIX = f"history_day_v{HISTORY_CACHE_VERSION}"
@@ -157,6 +158,75 @@ def _music_history_user_q(user):
     return models.Q(history_user_id=user_id) | (
         models.Q(history_user__isnull=True) & models.Q(id__in=owned_music_ids)
     )
+
+
+def game_play_minutes(user, day_start, day_end):
+    """Return the playtime each game gained on one day.
+
+    A Game row only ever carries lifetime playtime, so a day of play exists
+    solely as the difference between two ``HistoricalGame`` revisions — the
+    same shape the music and podcast history branches rely on. Result maps
+    game id to ``{"minutes", "played_at"}``, where ``played_at`` is the last
+    revision of the day.
+
+    Two kinds of rows are deliberately not play:
+    - creation rows, and every later row of a game created that same day: the
+      playtime a game arrives with is an imported backlog, and the importer's
+      own entry already accounts for it;
+    - rows where progress did not increase (a status change, a manual edit).
+    """
+    from django.apps import apps
+
+    HistoricalGame = apps.get_model("app", "HistoricalGame")
+    Game = apps.get_model("app", "Game")
+
+    user_q = models.Q(history_user=user) | models.Q(history_user__isnull=True)
+    day_game_ids = set(
+        HistoricalGame.objects.filter(
+            user_q,
+            history_type="~",
+            history_date__gte=day_start,
+            history_date__lt=day_end,
+        ).values_list("id", flat=True)
+    )
+    if not day_game_ids:
+        return {}
+
+    owned_ids = set(
+        Game.objects.filter(id__in=day_game_ids, user=user).values_list("id", flat=True)
+    )
+    if not owned_ids:
+        return {}
+
+    revisions = {}
+    for row in (
+        HistoricalGame.objects.filter(
+            id__in=owned_ids,
+            history_date__lt=day_end,
+        )
+        .values("id", "history_type", "history_date", "progress")
+        .order_by("id", "history_date", "history_id")
+    ):
+        revisions.setdefault(row["id"], []).append(row)
+
+    played = {}
+    for game_id, rows in revisions.items():
+        created_at = rows[0]["history_date"] if rows else None
+        if created_at and day_start <= created_at < day_end:
+            continue
+
+        previous = None
+        for row in rows:
+            progress = row["progress"] or 0
+            gained = progress - previous if previous is not None else 0
+            previous = progress
+            if gained <= 0 or not (day_start <= row["history_date"] < day_end):
+                continue
+            entry = played.setdefault(game_id, {"minutes": 0, "played_at": None})
+            entry["minutes"] += gained
+            entry["played_at"] = row["history_date"]
+
+    return played
 
 
 # ── Cache key functions ───────────────────────────────────────────────────────

@@ -23,10 +23,12 @@ from app.history_cache_utils import (
     _resolve_genres,
     _resolve_music_genres,
     expand_history_media_types,
+    game_play_minutes,
 )
 from app.history_entry_builders import (
     _attach_entry_score,
     _build_episode_entry,
+    _build_game_play_entry,
     _build_movie_entry,
     _format_boardgame_plays,
     _format_game_hours,
@@ -54,6 +56,42 @@ from app.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _game_play_entries(user, day_start, day_end, day_key):
+    """Return this day's game play entries and the games they belong to.
+
+    One entry per game per day, holding the playtime the game gained that
+    day — not its lifetime total, which is what the whole-row game entry
+    below shows. Games with an entry here are excluded from that branch so
+    the same minutes aren't counted twice.
+    """
+    played = game_play_minutes(user, day_start, day_end)
+    if not played:
+        return [], set()
+
+    games = {
+        game.id: game
+        for game in Game.objects.filter(id__in=played.keys()).select_related("item")
+    }
+
+    entries = []
+    played_game_ids = set()
+    for game_id, play in played.items():
+        game = games.get(game_id)
+        if not game or not game.item:
+            continue
+        entry = _build_game_play_entry(
+            game,
+            play["played_at"],
+            play["minutes"],
+            f"gameplay-{game_id}-{day_key}",
+        )
+        if entry:
+            entries.append(entry)
+            played_game_ids.add(game_id)
+
+    return entries, played_game_ids
 
 
 def build_history_day(user, day_key, logging_style_override=None, media_types=None):
@@ -516,10 +554,18 @@ def build_history_day(user, day_key, logging_style_override=None, media_types=No
             )
 
     # Games / Boardgames
+    game_play_entries, played_game_ids = (
+        _game_play_entries(user, day_start, day_end, day_key)
+        if include_game
+        else ([], set())
+    )
+    entries.extend(game_play_entries)
+
     if logging_style == "sessions":
         games = (
             (
                 Game.objects.filter(user=user)
+                .exclude(id__in=played_game_ids)
                 .filter(
                     models.Q(end_date__gte=day_start, end_date__lt=day_end)
                     | (
@@ -643,7 +689,9 @@ def build_history_day(user, day_key, logging_style_override=None, media_types=No
             entries.append(entry)
     else:
         games = (
-            Game.objects.filter(user=user).select_related("item")
+            Game.objects.filter(user=user)
+            .exclude(id__in=played_game_ids)
+            .select_related("item")
             if include_game
             else Game.objects.none()
         )

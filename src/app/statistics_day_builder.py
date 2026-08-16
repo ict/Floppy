@@ -12,6 +12,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from app import statistics as stats
+from app.history_cache_utils import game_play_minutes
 from app.metadata_utils import ANIME_SUPPLEMENT_GENRE, genre_list_has_name
 from app.models import MediaTypes, Sources
 
@@ -1013,7 +1014,13 @@ def build_stats_for_day(
             "game",
             prefetch,
         )
+        # Games with a play day are accounted for below, from the playtime
+        # they actually gained; letting the whole-row pass also spread their
+        # lifetime playtime over this day would count them twice.
+        played = game_play_minutes(user, day_start, day_end)
         for row in game_rows:
+            if row.get("id") in played:
+                continue
             activity_dt = (
                 row.get("end_date") or row.get("start_date") or row.get("created_at")
             )
@@ -1148,6 +1155,80 @@ def build_stats_for_day(
                     row.get("item__release_datetime"),
                     total_minutes,
                     game_id,
+                )
+
+        # Play days: minutes a game gained on this day, from its history rows.
+        # The loop above can only place a game by start/end/created date and
+        # then spreads its lifetime playtime over that span, which says
+        # nothing about the day a poller actually saw playtime arrive.
+        if played:
+            play_rows = {
+                row["id"]: row
+                for row in Game.objects.filter(id__in=played.keys()).values(
+                    "id",
+                    "item_id",
+                    "status",
+                    "score",
+                    "item__genres",
+                    "item__release_datetime",
+                )
+            }
+            for game_pk, play in played.items():
+                row = play_rows.get(game_pk)
+                if not row:
+                    continue
+                minutes = play["minutes"]
+                item_id = row.get("item_id")
+                activity_dt = play["played_at"]
+
+                _update_item_meta(
+                    MediaTypes.GAME.value,
+                    item_id,
+                    game_pk,
+                    row.get("status"),
+                    row.get("score"),
+                    activity_dt,
+                )
+                minutes_by_type[MediaTypes.GAME.value] += minutes
+                daily_minutes_by_type[MediaTypes.GAME.value] += minutes
+                _update_top_played(
+                    MediaTypes.GAME.value,
+                    item_id,
+                    game_pk,
+                    minutes=minutes,
+                    plays=1,
+                    episode_count=0,
+                    activity_dt=activity_dt,
+                )
+
+                rollup = game_rollups.setdefault(
+                    item_id,
+                    {
+                        "minutes_total": 0,
+                        "days": 0,
+                        "activity_dt": None,
+                        "media_id": game_pk,
+                    },
+                )
+                rollup["minutes_total"] += minutes
+                rollup["activity_dt"] = activity_dt
+                rollup["media_id"] = game_pk
+                if item_id not in game_rollup_days_counted:
+                    rollup["days"] += 1
+                    game_rollup_days_counted.add(item_id)
+
+                if not _add_genres(game_genres, row.get("item__genres"), minutes):
+                    missing_genres += 1
+                    if item_id:
+                        missing_genre_item_ids.add(item_id)
+                if item_id:
+                    for genre in stats._coerce_genre_list(row.get("item__genres")):
+                        game_genres[str(genre).title()]["game_ids"].add(item_id)
+                _add_game_decade(
+                    game_decades,
+                    row.get("item__release_datetime"),
+                    minutes,
+                    item_id,
                 )
 
     if MediaTypes.BOARDGAME.value in active_media_types:

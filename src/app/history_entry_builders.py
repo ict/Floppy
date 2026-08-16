@@ -313,6 +313,41 @@ def _build_movie_entry(movie):
     return entry
 
 
+def _build_game_play_entry(game, played_at, minutes, entry_key):
+    """Build the entry for one day's worth of play on a game.
+
+    Unlike the whole-row game entry, this represents a single tracked play
+    session: the playtime a poller (Steam) saw the game gain, on the day it
+    saw it. ``minutes`` is that gain, not the game's lifetime playtime.
+    """
+    played_at_local = _localize_datetime(played_at)
+    if not played_at_local:
+        return None
+
+    genres = _resolve_genres(game.item)
+
+    entry = {
+        "media_type": MediaTypes.GAME.value,
+        "item": _serialize_item(game.item),
+        "poster": game.item.image or settings.IMG_NONE,
+        "title": game.item.title,
+        "display_title": game.item.title,
+        "progress_display": _format_game_hours(minutes),
+        "date_range_display": None,
+        "episode_label": None,
+        "episode_code": None,
+        "played_at_local": played_at_local,
+        "runtime_minutes": minutes,
+        "runtime_display": helpers.minutes_to_hhmm(minutes) if minutes else None,
+        "instance_id": game.id,
+        "entry_key": entry_key,
+    }
+    _attach_entry_score(entry, game)
+    if genres:
+        entry["genres"] = genres
+    return entry
+
+
 # ── Music builders ────────────────────────────────────────────────────────────
 
 

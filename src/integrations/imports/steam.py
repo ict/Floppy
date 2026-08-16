@@ -4,6 +4,7 @@ from collections import defaultdict
 
 import requests
 from django.conf import settings
+from django.core.cache import cache
 
 import app
 from app.models import MediaTypes, Sources, Status
@@ -16,6 +17,16 @@ logger = logging.getLogger(__name__)
 
 STEAM_API_BASE_URL = "https://api.steampowered.com"
 IMPORT_NOTE = "Imported from Steam"
+
+# Steam only ever reports cumulative playtime, so a play day is the difference
+# between two runs. Frequent runs are what makes the resolution useful, and a
+# run is only cheap if it does not re-resolve every owned game against IGDB —
+# hence the appid -> IGDB id map cached here. NO_IGDB_MATCH is cached too, so
+# the handful of titles IGDB doesn't know don't cost a request every run.
+APPID_MAP_CACHE_PREFIX = "steam_appid_igdb"
+APPID_MAP_CACHE_TIMEOUT = 60 * 60 * 24 * 30  # 30 days
+NO_IGDB_MATCH_CACHE_TIMEOUT = 60 * 60 * 24 * 7  # 7 days
+NO_IGDB_MATCH = "__no_igdb_match__"
 
 
 def importer(steam_id, user, mode):
@@ -47,8 +58,8 @@ class SteamImporter:
 
         self.existing_media = helpers.get_existing_media(user)
 
-        self.to_update = []
-        self.to_update_meta = []
+        self.played = 0
+        self.minutes_played = 0
 
         self.bulk_media = defaultdict(list)
 
@@ -71,25 +82,11 @@ class SteamImporter:
 
         helpers.bulk_create_media(self.bulk_media, self.user)
 
-        # Update existing games
-        if self.to_update:
-            app.models.Game.objects.bulk_update(
-                self.to_update, fields=["progress", "status"]
-            )
+        if self.played:
             logger.info(
-                "Updated %d existing games for user %s",
-                len(self.to_update),
-                self.user.username,
-            )
-
-        # Update item metadata
-        if self.to_update_meta:
-            app.models.Item.objects.bulk_update(
-                self.to_update_meta, fields=["title", "image"]
-            )
-            logger.info(
-                "Updated metadata for %d items for user %s",
-                len(self.to_update_meta),
+                "Recorded %d minutes of play across %d games for user %s",
+                self.minutes_played,
+                self.played,
                 self.user.username,
             )
 
@@ -182,10 +179,9 @@ class SteamImporter:
         playtime_2weeks = game_data.get("playtime_2weeks", 0)  # in minutes
 
         try:
-            # Try to match with IGDB
-            igdb_game = self._match_with_igdb(name, appid)
+            media_id = self._igdb_id_for_appid(appid, name)
 
-            if not igdb_game:
+            if media_id is None:
                 # Skip games that can't be matched to IGDB
                 logger.debug(
                     "Skipping Steam game %s (appid: %s) - no IGDB match found",
@@ -197,29 +193,16 @@ class SteamImporter:
                 )
                 return
 
-            media_id = str(igdb_game["media_id"])
             existing = self.existing_media[MediaTypes.GAME.value][
                 Sources.IGDB.value
             ].get(media_id)
             if existing:
-                if self.mode == "overwrite":
-                    existing.progress = playtime_forever
-                    # Conscious choice: User manually set status to Completed/Dropped, we should not change it
-                    if existing.status not in {
-                        Status.COMPLETED.value,
-                        Status.DROPPED.value,
-                    }:
-                        existing.status = self._determine_game_status(
-                            playtime_forever, playtime_2weeks
-                        )
-                    self.to_update.append(existing)
-
-                item = existing.item
-                item.title = igdb_game["title"]
-                item.image = igdb_game["image"]
-                self.to_update_meta.append(item)
-                # In "new" mode, skip existing games
+                # Playtime is applied in both modes: a Steam playtime increase
+                # is new information, not a value of the user's to clobber.
+                # Decreases are ignored, so manually raised playtime survives.
+                self._apply_playtime(existing, playtime_forever, playtime_2weeks)
             else:
+                igdb_game = self._fetch_igdb_metadata(media_id, name)
                 item, _ = app.models.Item.objects.get_or_create(
                     media_id=media_id,
                     source=Sources.IGDB.value,
@@ -286,32 +269,99 @@ class SteamImporter:
         # Games with total playtime but no recent activity are "On Hold"
         return Status.PAUSED.value
 
-    def _match_with_igdb(self, game_name, steam_appid):
-        """Try to match Steam game with IGDB using External Game endpoint."""
-        # Try to find IGDB game by Steam App ID using external_game endpoint
+    def _apply_playtime(self, game, playtime_forever, playtime_2weeks):
+        """Record the playtime a tracked game gained since the last run.
+
+        The save is deliberately per-game rather than a bulk update: only a
+        real save writes the ``HistoricalGame`` row that the history and
+        statistics builders read a play day out of. A run that finds nothing
+        new writes nothing, so history stays free of empty entries.
+        """
+        previous = game.progress or 0
+        delta = playtime_forever - previous
+
+        # Status is only ever touched on real activity, or to retire a game
+        # from "In progress" once Steam reports no play in the last 2 weeks.
+        # Anything else is the user's own filing and stays as they left it.
+        stale_in_progress = (
+            game.status == Status.IN_PROGRESS.value and not playtime_2weeks
+        )
+        new_status = game.status
+        # Conscious choice: User manually set status to Completed/Dropped, we should not change it
+        if (delta > 0 or stale_in_progress) and game.status not in {
+            Status.COMPLETED.value,
+            Status.DROPPED.value,
+        }:
+            new_status = self._determine_game_status(
+                playtime_forever or previous,
+                playtime_2weeks,
+            )
+
+        update_fields = []
+        if delta > 0:
+            game.progress = playtime_forever
+            update_fields.append("progress")
+        if new_status != game.status:
+            game.status = new_status
+            update_fields.append("status")
+
+        if not update_fields:
+            return
+
+        # Media.save() would fetch this from the DB per game otherwise.
+        game._history_user = self.user
+        game.save(update_fields=update_fields)
+
+        if delta > 0:
+            self.played += 1
+            self.minutes_played += delta
+            logger.info(
+                "%s: +%d minutes (%d total) for user %s",
+                game.item.title,
+                delta,
+                playtime_forever,
+                self.user.username,
+            )
+
+    def _igdb_id_for_appid(self, steam_appid, game_name):
+        """Resolve a Steam appid to an IGDB id, caching both hit and miss.
+
+        Returns the IGDB id as a string, or None when IGDB doesn't know the
+        appid. The cache is what keeps a run that only needs to notice new
+        playtime from costing one IGDB request per owned game.
+        """
+        cache_key = f"{APPID_MAP_CACHE_PREFIX}_{steam_appid}"
+        cached = cache.get(cache_key)
+
+        if cached == NO_IGDB_MATCH:
+            return None
+        if cached:
+            return cached
 
         igdb_game_id = external_game(steam_appid, ExternalGameSource.STEAM)
 
         if not igdb_game_id:
+            cache.set(cache_key, NO_IGDB_MATCH, NO_IGDB_MATCH_CACHE_TIMEOUT)
             return None
 
-        # Get the game details using the IGDB ID
-        game_details = services.get_media_metadata(
-            MediaTypes.GAME.value,
-            str(igdb_game_id),
-            Sources.IGDB.value,
-        )
-
+        media_id = str(igdb_game_id)
+        cache.set(cache_key, media_id, APPID_MAP_CACHE_TIMEOUT)
         logger.debug(
             "Matched Steam game %s (appid: %s) with IGDB ID %s via external_game",
             game_name,
             steam_appid,
-            igdb_game_id,
+            media_id,
+        )
+        return media_id
+
+    def _fetch_igdb_metadata(self, media_id, game_name):
+        """Fetch the title and image for a game about to be created."""
+        game_details = services.get_media_metadata(
+            MediaTypes.GAME.value,
+            media_id,
+            Sources.IGDB.value,
         )
         return {
-            "media_id": igdb_game_id,
-            "source": Sources.IGDB.value,
-            "media_type": MediaTypes.GAME.value,
             "title": game_details.get("title", game_name),
             "image": game_details["image"],
         }

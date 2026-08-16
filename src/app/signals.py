@@ -1242,16 +1242,23 @@ def refresh_statistics_cache_on_game_change(sender, instance, **kwargs):
     )
     range_keys = history_cache.history_day_keys_for_range(start_dt, end_dt)
     session_key = history_cache.history_day_key(end_dt or start_dt)
+    # A play day is derived from the HistoricalGame row this save just wrote,
+    # which is stamped now — not from start_date/end_date, which a playtime
+    # poller never sets. Without this the play day keeps its stale payload.
+    play_day_key = history_cache.history_day_key(timezone.now())
     stats_day_keys = set(range_keys or [])
     if session_key:
         stats_day_keys.add(session_key)
+    if play_day_key:
+        stats_day_keys.add(play_day_key)
+    day_keys = [key for key in (session_key, play_day_key) if key]
     _handle_media_cache_change(
         user_id,
         MediaTypes.GAME.value,
         reason="game_change",
         history_specs=[
-            (range_keys, ("repeats",)),
-            ([session_key] if session_key else [], ("sessions",)),
+            (list({*(range_keys or []), *day_keys}), ("repeats",)),
+            (day_keys, ("sessions",)),
         ],
         statistics_day_values=stats_day_keys,
     )

@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.test import TestCase
 from requests import Response
 from requests.exceptions import HTTPError
@@ -22,6 +23,22 @@ mock_path = Path(__file__).resolve().parent.parent / "mock_data"
 app_mock_path = (
     Path(__file__).resolve().parent.parent.parent.parent / "app" / "tests" / "mock_data"
 )
+
+
+def _owned_games_response(playtime_forever, playtime_2weeks=0):
+    """Build a one-game GetOwnedGames payload."""
+    return {
+        "response": {
+            "games": [
+                {
+                    "appid": 730,
+                    "name": "Counter-Strike 2",
+                    "playtime_forever": playtime_forever,
+                    "playtime_2weeks": playtime_2weeks,
+                },
+            ],
+        },
+    }
 
 
 class ImportSteam(TestCase):
@@ -163,6 +180,125 @@ class ImportSteam(TestCase):
 
         status = importer_instance._determine_game_status(100, 0)
         self.assertEqual(status, Status.PAUSED.value)
+
+    @patch("integrations.imports.steam.services.api_request")
+    @patch("integrations.imports.steam.external_game")
+    @patch("integrations.imports.steam.services.get_media_metadata")
+    def test_second_run_records_playtime_gained(
+        self,
+        mock_get_metadata,
+        mock_external_game,
+        mock_api_request,
+    ):
+        """A later run must record the playtime a game gained as history."""
+        cache.clear()
+        self.addCleanup(cache.clear)
+        mock_external_game.return_value = 1
+        mock_get_metadata.return_value = {
+            "title": "Counter-Strike 2",
+            "image": "http://example.com/cs2.jpg",
+            "max_progress": None,
+        }
+        mock_api_request.return_value = _owned_games_response(1250)
+
+        with patch("app.models.Item.fetch_releases"):
+            steam.importer("76561198000000000", self.user, "new")
+
+            game = Game.objects.get(user=self.user)
+            self.assertEqual(game.history.count(), 1)
+
+            mock_api_request.return_value = _owned_games_response(1310)
+            steam.importer("76561198000000000", self.user, "new")
+
+        game.refresh_from_db()
+        self.assertEqual(game.progress, 1310)
+        self.assertEqual(game.history.filter(history_type="~").count(), 1)
+        self.assertEqual(game.history.latest("history_id").progress, 1310)
+
+    @patch("integrations.imports.steam.services.api_request")
+    @patch("integrations.imports.steam.external_game")
+    @patch("integrations.imports.steam.services.get_media_metadata")
+    def test_run_without_playtime_writes_nothing(
+        self,
+        mock_get_metadata,
+        mock_external_game,
+        mock_api_request,
+    ):
+        """An idle run must not litter history with empty revisions."""
+        cache.clear()
+        self.addCleanup(cache.clear)
+        mock_external_game.return_value = 1
+        mock_get_metadata.return_value = {
+            "title": "Counter-Strike 2",
+            "image": "http://example.com/cs2.jpg",
+            "max_progress": None,
+        }
+        mock_api_request.return_value = _owned_games_response(1250)
+
+        with patch("app.models.Item.fetch_releases"):
+            steam.importer("76561198000000000", self.user, "new")
+            steam.importer("76561198000000000", self.user, "new")
+
+        game = Game.objects.get(user=self.user)
+        self.assertEqual(game.history.count(), 1)
+
+    @patch("integrations.imports.steam.services.api_request")
+    @patch("integrations.imports.steam.external_game")
+    @patch("integrations.imports.steam.services.get_media_metadata")
+    def test_lower_steam_playtime_is_ignored(
+        self,
+        mock_get_metadata,
+        mock_external_game,
+        mock_api_request,
+    ):
+        """Manually raised playtime must survive a run that reports less."""
+        cache.clear()
+        self.addCleanup(cache.clear)
+        mock_external_game.return_value = 1
+        mock_get_metadata.return_value = {
+            "title": "Counter-Strike 2",
+            "image": "http://example.com/cs2.jpg",
+            "max_progress": None,
+        }
+        mock_api_request.return_value = _owned_games_response(1250)
+
+        with patch("app.models.Item.fetch_releases"):
+            steam.importer("76561198000000000", self.user, "new")
+
+            game = Game.objects.get(user=self.user)
+            game.progress = 5000
+            game.save(update_fields=["progress"])
+
+            steam.importer("76561198000000000", self.user, "new")
+
+        game.refresh_from_db()
+        self.assertEqual(game.progress, 5000)
+
+    @patch("integrations.imports.steam.services.api_request")
+    @patch("integrations.imports.steam.external_game")
+    @patch("integrations.imports.steam.services.get_media_metadata")
+    def test_known_appid_is_not_resolved_against_igdb_again(
+        self,
+        mock_get_metadata,
+        mock_external_game,
+        mock_api_request,
+    ):
+        """Repeat runs are only cheap if they skip the IGDB round trip."""
+        cache.clear()
+        self.addCleanup(cache.clear)
+        mock_external_game.return_value = 1
+        mock_get_metadata.return_value = {
+            "title": "Counter-Strike 2",
+            "image": "http://example.com/cs2.jpg",
+            "max_progress": None,
+        }
+        mock_api_request.return_value = _owned_games_response(1250)
+
+        with patch("app.models.Item.fetch_releases"):
+            steam.importer("76561198000000000", self.user, "new")
+            steam.importer("76561198000000000", self.user, "new")
+
+        self.assertEqual(mock_external_game.call_count, 1)
 
     @patch("integrations.imports.steam.services.api_request")
     def test_import_steam_no_api_key(self, _mock_api_request):
