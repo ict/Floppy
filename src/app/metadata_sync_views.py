@@ -490,6 +490,17 @@ def set_hardcover_edition(request, item_id):
     )
 
 
+def _owned_media_queryset(user, item, media_model):
+    """Return the user's rows for `item`, whatever the media type's user link is.
+
+    Episode rows have no `user` column -- ownership is inherited from the
+    related season -- so filtering them by `user=` raises FieldError.
+    """
+    if item.media_type == MediaTypes.EPISODE.value:
+        return media_model.objects.filter(related_season__user=user, item=item)
+    return media_model.objects.filter(user=user, item=item)
+
+
 @login_required
 @require_POST
 def update_item_image(request, item_id):
@@ -499,7 +510,7 @@ def update_item_image(request, item_id):
 
     item = get_object_or_404(Item, id=item_id)
     media_model = apps.get_model("app", item.media_type)
-    if not media_model.objects.filter(user=request.user, item=item).exists():
+    if not _owned_media_queryset(request.user, item, media_model).exists():
         messages.error(request, "You can only update images for items in your library.")
         return helpers.redirect_back(request)
 
@@ -534,13 +545,7 @@ def update_manual_item_metadata(request, item_id):
     return_url = helpers.normalize_navigation_url(request.POST.get("return_url"))
     item = get_object_or_404(Item, id=item_id)
     media_model = apps.get_model("app", item.media_type)
-    # Episode rows have no `user` column -- ownership is inherited from the
-    # related season -- so filtering them by `user=` raises FieldError.
-    if item.media_type == MediaTypes.EPISODE.value:
-        owned = media_model.objects.filter(related_season__user=request.user, item=item)
-    else:
-        owned = media_model.objects.filter(user=request.user, item=item)
-    if not owned.exists():
+    if not _owned_media_queryset(request.user, item, media_model).exists():
         messages.error(
             request, "You can only update metadata for items in your library."
         )

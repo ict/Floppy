@@ -728,6 +728,101 @@ class TrackModalViewTests(TestCase):
             "https://images.example.com/updated-poster.jpg",
         )
 
+    def test_update_item_image_for_tracked_episode(self):
+        """Episodes are owned through their season, not a `user` column."""
+        tv_item = Item.objects.create(
+            media_id="image-show-1",
+            source=Sources.TMDB.value,
+            media_type=MediaTypes.TV.value,
+            title="Image Show",
+            image="http://example.com/show.jpg",
+        )
+        tv = TV.objects.create(item=tv_item, user=self.user)
+        season_item = Item.objects.create(
+            media_id="image-show-1",
+            source=Sources.TMDB.value,
+            media_type=MediaTypes.SEASON.value,
+            title="Image Show Season 1",
+            image="http://example.com/season.jpg",
+            season_number=1,
+        )
+        season = Season.objects.create(
+            item=season_item,
+            user=self.user,
+            related_tv=tv,
+        )
+        episode_item = Item.objects.create(
+            media_id="image-show-1",
+            source=Sources.TMDB.value,
+            media_type=MediaTypes.EPISODE.value,
+            title="Image Episode",
+            image="http://example.com/episode.jpg",
+            season_number=1,
+            episode_number=1,
+        )
+        Episode.objects.create(
+            item=episode_item,
+            related_season=season,
+            end_date=datetime(2025, 1, 2, 12, 0, tzinfo=UTC),
+        )
+
+        response = self.client.post(
+            reverse("update_item_image", args=[episode_item.id]),
+            {
+                "image_url": "https://images.example.com/updated-still.jpg",
+                "return_url": "/home",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, "/home")
+
+        episode_item.refresh_from_db()
+        self.assertEqual(
+            episode_item.image,
+            "https://images.example.com/updated-still.jpg",
+        )
+
+    def test_update_item_image_rejects_untracked_episode(self):
+        """An episode nobody tracks is still not the requesting user's to edit."""
+        tv_item = Item.objects.create(
+            media_id="image-show-2",
+            source=Sources.TMDB.value,
+            media_type=MediaTypes.TV.value,
+            title="Untracked Show",
+            image="http://example.com/show.jpg",
+        )
+        tv = TV.objects.create(item=tv_item, user=self.user)
+        season_item = Item.objects.create(
+            media_id="image-show-2",
+            source=Sources.TMDB.value,
+            media_type=MediaTypes.SEASON.value,
+            title="Untracked Show Season 1",
+            season_number=1,
+        )
+        Season.objects.create(item=season_item, user=self.user, related_tv=tv)
+        episode_item = Item.objects.create(
+            media_id="image-show-2",
+            source=Sources.TMDB.value,
+            media_type=MediaTypes.EPISODE.value,
+            title="Untracked Episode",
+            image="http://example.com/episode.jpg",
+            season_number=1,
+            episode_number=1,
+        )
+
+        response = self.client.post(
+            reverse("update_item_image", args=[episode_item.id]),
+            {
+                "image_url": "https://images.example.com/nope.jpg",
+                "return_url": "/home",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        episode_item.refresh_from_db()
+        self.assertEqual(episode_item.image, "http://example.com/episode.jpg")
+
     def test_track_modal_renders_custom_metadata_form_for_manual_movie(self):
         """Manual/custom items should expose the full metadata editor."""
         manual_item = Item.objects.create(
