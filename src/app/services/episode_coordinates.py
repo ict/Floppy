@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.models import Episode, MediaTypes, Season
+from app.models import Episode, MediaTypes, Season, Sources
 from app.providers import services
 
 
@@ -72,6 +72,20 @@ def resolve_episode_coordinate(
     normalized_episode_number = int(episode_number)
     episode = episode_map.get(normalized_episode_number)
     if episode is None:
+        # A manual show has no provider to be
+        # authoritative — its season "metadata" is generated from the episode
+        # Items that already exist (app/providers/manual.py). Validating a
+        # requested episode number against that list means a manual season can
+        # never grow: Season.get_episode_item() raises here before it can
+        # create the Item, so the API watch/drop routes 404 with "Episode not
+        # found" for every new episode, and callers additionally treat the
+        # raise as a signal to delete "detached" history for the route. Manual
+        # coordinates are therefore always accepted, with empty episode
+        # metadata for a number that has no Item yet — the caller fills the
+        # fields in (the Kodi scrobbler PATCHes title/still/runtime right after
+        # the watch call).
+        if source == Sources.MANUAL.value:
+            return EpisodeCoordinate(season_metadata=season_metadata, episode={})
         message = f"Episode {season_number}x{normalized_episode_number} was not found."
         raise InvalidEpisodeCoordinateError(message)
     return EpisodeCoordinate(season_metadata=season_metadata, episode=episode)
